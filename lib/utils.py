@@ -1828,6 +1828,8 @@ def get_survival_likelihood(hazards_y, batch_dict, include_aug_loss = False, eps
 			events = batch_dict['labels'].view(-1)
 			return (censored_ll.mul(1 - events) + (uncensored_ll).mul(events)).sum().mul(-1)
 		else: # competing events
+			if not batch_dict['mask_surv'].any(dim=1).all():
+				raise ValueError("mask_surv must select at least one interval per subject")
 			for idx, (label, pred_sel) in enumerate(zip(batch_dict['labels'], batch_dict['mask_surv'])):
 				if label == 0: # censored case
 					# hazard per sample
@@ -1845,12 +1847,10 @@ def get_survival_likelihood(hazards_y, batch_dict, include_aug_loss = False, eps
 					hazards_ps = hazards_y[0, :, :, int(label_np - 1)][idx]
 					hazards_ps_sel = torch.masked_select(hazards_ps.view(-1), pred_sel.bool())
 
-					if len(hazards_ps_sel) == 1:
-						# if a sample survives up to only one time unit, exclude the sample 
-						continue
 					hazard_at_event = hazards_ps_sel[-1]
 					hazards_ps_not = hazards_y[0, :, :, n_events][idx]
 					hazards_ps_sel_not = torch.masked_select(hazards_ps_not.view(-1), pred_sel.bool())
+					# A first-interval event has no preceding log-survival terms, so their sum is zero.
 					hazard_ps_sel_not_bf_event = hazards_ps_sel_not[:-1]
 
 					ll_ind = (hazard_ps_sel_not_bf_event + eps).log().sum().add(hazard_at_event.add(eps).log())# individual likelihood
@@ -1859,15 +1859,12 @@ def get_survival_likelihood(hazards_y, batch_dict, include_aug_loss = False, eps
 					if np.isinf(int_loss.cpu().detach().numpy()):
 						raise KeyError('Detect NaN survival loss')
 
-			if len(censored_ll) > 0 and len(uncensored_ll) > 0:
-				censored_ll = torch.stack(censored_ll, 0).to(get_device(hazards_y[0]))
-				uncensored_ll = torch.stack(uncensored_ll, 0).to(get_device(hazards_y[0]))
-				loss = (censored_ll.sum() + uncensored_ll.sum()).mul(-1)
-				if np.isinf(loss.cpu().detach().numpy()):
-					raise KeyError('Detect NaN survival loss')
-				return (censored_ll.sum() + uncensored_ll.sum()).mul(-1)
-			else:
-				return 0
+			censored_sum = torch.stack(censored_ll).sum() if censored_ll else hazards_y.new_zeros(())
+			uncensored_sum = torch.stack(uncensored_ll).sum() if uncensored_ll else hazards_y.new_zeros(())
+			loss = -(censored_sum + uncensored_sum)
+			if np.isinf(loss.cpu().detach().numpy()):
+				raise KeyError('Detect NaN survival loss')
+			return loss
 	else:
 		raise NotImplementedError
 
