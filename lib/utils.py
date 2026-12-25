@@ -1544,7 +1544,7 @@ def variable_time_collate_fn_survival(batch, device = torch.device("cpu"), data_
 			vals = vals.to(device)
 			mask = mask.to(device)
 			mask_surv = mask_surv.to(device) # mask for survival. only use hazard from the latest observation to its time of the event
-			assert mask_surv.sum() > 0, f"tte value has to be greater than the lastest observation time for ID: {record_id}"
+			assert mask_surv.sum() > 0, "Event or censoring time must follow the last observation"
 
 			if labels is not None:
 				labels = labels.to(device)
@@ -2179,7 +2179,11 @@ def display_performance_at_quantiles(test_stat_dic, ef_surv = False, n_events = 
 
 
 def pre_process_data(data, data_info_dic, max_pred_window = None, n_events = 1, dataset = 'general', exclude_samples_wo_pred_window = True, random_seed = 0): 
-		
+	"""Keep numeric or nonblank string IDs in input order, one contiguous block per subject.
+
+	Loaders export str(id), so raw IDs and their exact, untrimmed strings must
+	identify the same subjects. Repeated visits within a block share that key.
+	"""
 	dat_cat = data[data_info_dic['feat_cat']].copy()
 	# data preprocessing before missing values are replaced by 0
 	# categorical variables : 0 -> -1
@@ -2231,7 +2235,25 @@ def pre_process_data(data, data_info_dic, max_pred_window = None, n_events = 1, 
 		else:
 			durations = (data[data_info_dic['time_to_event_col']] - data[data_info_dic['time_col']]).values
 
-	ids_ = data[data_info_dic['id_col']].values
+	subject_ids = data[data_info_dic['id_col']]
+	# Check both directions before groupby can merge equal keys such as True and 1.
+	export_names = {}
+	for key in subject_ids:
+		name = str(key)
+		if pd.isna(key) or not name.strip():
+			raise ValueError("Subject IDs must be present and nonblank")
+		if export_names.setdefault(key, name) != name:
+			raise ValueError("Equal subject IDs must have identical string representations")
+	if len(set(export_names.values())) != len(export_names):
+		raise ValueError("Subject IDs must be unique after string conversion")
+
+	# Each range represents one visit block. A repeated block would overwrite earlier visits.
+	sampled_ids = [key for key, _ in itertools.groupby(subject_ids)]
+	if not sampled_ids:
+		raise ValueError("No eligible subjects: input contains no visits")
+	if len(sampled_ids) != len(set(sampled_ids)):
+		raise ValueError("Visits for each subject must be contiguous")
+	ids_ = subject_ids.values
 	sample_id_to_range_dic = {}; got_first_idx = False; prev_id_ = ids_[0]; start_idx = None; end_idx = None
 	if n_events > 1:
 		times_ = data[data_info_dic['time_col']].values
@@ -2268,22 +2290,16 @@ def pre_process_data(data, data_info_dic, max_pred_window = None, n_events = 1, 
 		sample_id_to_range_dic[prev_id_] = (start_idx, end_idx)
 	# set missing values to 0; all zeroed values will be masked
 	x_ = SimpleImputer(missing_values=np.nan, strategy='constant', fill_value=0.0).fit_transform(x)
-	sampled_ids = sorted(set(data[data_info_dic['id_col']]))
-	skipped_samples = []; # those who experience event at time t which corresponds to the last observed time (i.e. observed remaining tte = 0))
 	if dataset == 'general':
 		x, m, t, t_end, e, dur, ms = [], [], [], [], [], [], [] # where m is a mask for observed values, ms is a mask for hazard function
 		x_ext, m_ext, t_ext, ids = [], [], [], []
-		# sample_ids = sorted(list(set(data[data_info_dic['id_col']]))); 
 		for id_ in tqdm(sampled_ids, desc = 'Pre-processing data...'):
-			# if id_ in sampled_ids: # make sure id_ belongs to the sampled cohort
-			ids.append(id_)
 			start, end = sample_id_to_range_dic[id_]
-			if exclude_samples_wo_pred_window:
-				if end is None:
-					skipped_samples.append(id_)
-					continue
-			else:
-				assert end is not None, f"tte value has to be greater than the lastest observation time for ID: {id_}"
+			if end is None:
+				if not exclude_samples_wo_pred_window:
+					raise AssertionError("Event or censoring time must follow the last observation")
+				continue
+			ids.append(id_)
 			x.append(x_[start:end])
 			m.append((x_[start:end] != 0)*1)
 			t.append(time[start:end])
@@ -2309,10 +2325,12 @@ def pre_process_data(data, data_info_dic, max_pred_window = None, n_events = 1, 
 				e.append(event[start:end][-1])
 	else:
 		raise NotImplementedError
-	# print('Complete!')
-	# print('\n')
-	print('excluded samples due to event times overlapping last observation times (i.e. remaining t_i = 0) : ', skipped_samples)
-	print('n = ', len(skipped_samples))
+	print("Subjects excluded without a prediction window:", len(sampled_ids) - len(ids))
+	if not ids:
+		raise ValueError("No eligible subjects remain after excluding subjects without a prediction window")
+	# The standard loaders zip these fields by position. Never truncate unequal lists.
+	if max_pred_window is not None and any(len(field) != len(ids) for field in (x, m, ms, t, e, dur)):
+		raise ValueError("Subject IDs and survival record fields must have equal lengths")
 	return ids, x, x_ext, m, m_ext, ms, t, t_ext, e, dur, feat_names, max(t_end)
 
 def get_data_obj_merged(data_train, data_valid, data_info_dic, n_samples = None, max_pred_window = None, n_events = 1, dataset = 'general', random_seed = 0, device = None, feat_reconstr = None, process_eval_set = False, check_extrapolation = False, param_dics = None, min_max_tuple = None, max_obs_time = None, exclude_samples_wo_pred_window = True):
