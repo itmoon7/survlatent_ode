@@ -884,6 +884,14 @@ def compute_dynamic_auc(surv_prob, data_dict_train, data_dict_test, eval_info_di
 	return perf_per_round_dic
 
 def get_remaining_time_to_event(data_dict, num_samples, torch_ver = False):
+	# Standard batches already measure follow-up from the last visit.
+	# event_times is relative to the first visit, so subtracting an absolute bin is unsafe.
+	remaining = data_dict.get('remaining_time_to_event')
+	if remaining is not None:
+		times = data_dict['event_times'].new_tensor(remaining)
+		if torch_ver:
+			return times[torch.arange(num_samples, device=times.device)]
+		return [times[j] for j in range(num_samples)]
 	if torch_ver:
 		remaining_time_to_event = torch.zeros(num_samples)#.to(device)
 		for j in range(num_samples):
@@ -1578,12 +1586,13 @@ def variable_time_collate_fn_survival(batch, device = torch.device("cpu"), data_
 			time_to_event_idx = len(combined_tt[combined_tt < dur_oi]) - 1
 			
 			pred_start_idx = len(combined_tt[combined_tt < tt[-1]]) 
+			# Keep the legacy batch rank based on follow-up from the first visit.
 			if time_to_event_idx == len(combined_tt) - 1:
 				combined_time_to_event_idx[b] = time_to_event_idx + len(dur_total[dur_total < float(dur_oi)])
-				pred_end_idx = time_to_event_idx + int(dur_oi - combined_tt[-1]) + 1
 			else: 
 				combined_time_to_event_idx[b] = len(combined_tt[combined_tt < dur_oi]) - 1
-				pred_end_idx = len(combined_tt[combined_tt <= dur_oi]) 
+			# Absolute endpoint plus one is metadata only and can equal H + 1.
+			pred_end_idx = int(tt[0]) + int(dur_oi) + 1
 			pred_horizon_idx.append((pred_start_idx, pred_end_idx))
 			# breakpoint()
 			if pred_start_idx > pred_end_idx:
@@ -2307,16 +2316,15 @@ def pre_process_data(data, data_info_dic, max_pred_window = None, n_events = 1, 
 			if max_pred_window is not None: # perform administrative censoring
 				last_obs_time = int(time[end-1]) 
 				dur_from_last_obs = int(durations[end-1])
-				dur_from_init_obs = int(durations[start])
 				remain_dur = int(max_pred_window - dur_from_last_obs - last_obs_time) 
 				if remain_dur <= 0:
 					e.append(0)
 					remain_dur = max(0, int(max_pred_window - dur_from_last_obs - last_obs_time))
 					dur_from_last_obs = min(dur_from_last_obs, int(max_pred_window - last_obs_time))  # Make sure dur_from_last_obs >= 0
-					dur.append(durations[start:end] - (dur_from_init_obs - max_pred_window)) # administratively censor samples at the max prediction time window
 				else:
 					e.append(event[start:end][-1]) 
-					dur.append(durations[start:end])
+				# Endpoints were clipped at H before subtracting each visit time.
+				dur.append(durations[start:end])
 				# mask for survival such that hazards from the latest measurement for each sample are incorporated into the loss
 				ms_ = list(np.zeros(last_obs_time, dtype = bool)) + list(np.ones(dur_from_last_obs, dtype = bool)) + list(np.zeros(remain_dur, dtype = bool))
 				ms.append(ms_)
