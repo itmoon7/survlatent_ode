@@ -466,11 +466,14 @@ def subsample_observed_data(data_dict, n_tp_to_sample = None, n_points_to_cut = 
 
 	return new_data_dict
 
+DEFAULT_C_INDEX_HORIZON = 180  # Completed bins after prediction, independent of the absolute grid.
+
+
 def compute_loss_all_batches(model, train_dataloader, valid_dataloader, params_dic, n_batches_train, device,
 	n_latent_traj = 1, kl_coef = 1., 
 	max_samples_for_eval = None, plot_survival_curves = True, itr = None, 
 	plot_concord_ibs_across_epoch = True, filename_suffix = None,
-	surv_est = None, dataset = None, bootstrap = False, feat_names = None, max_pred_window = None, min_max_data_tuple = None, survival_loss_scale = 10, optimizer = None, n_events = 1, valid_batch_size = 200):
+	surv_est = None, dataset = None, bootstrap = False, feat_names = None, max_pred_window = None, min_max_data_tuple = None, survival_loss_scale = 10, optimizer = None, n_events = 1, valid_batch_size = 200, c_index_horizon=DEFAULT_C_INDEX_HORIZON):
 
 	curr_epoch = itr // n_batches_train
 	# print('curr_epoch : ', curr_epoch)
@@ -529,7 +532,7 @@ def compute_loss_all_batches(model, train_dataloader, valid_dataloader, params_d
 	print('============ Validation set performance ============')
 	print('survival log-likelihood : ', np.round(survival_loss,4))
 	print('reconstr. likelihood : ', np.round(reconstr_loss, 4))
-	remaining_time_to_event, _, perf_dic, quantile_perf_dic = get_performance_results(model, results, batch_dict_train, batch_dict, curr_epoch = curr_epoch, dataset = dataset, surv_est = surv_est, bootstrap = bootstrap, filename_suffix = filename_suffix, event_time_horizon = (min_event_time, max_event_time, tp_res), plot_survival_curves = plot_survival_curves, validation = validation, feat_names = feat_names, n_events = n_events)
+	remaining_time_to_event, _, perf_dic, quantile_perf_dic = get_performance_results(model, results, batch_dict_train, batch_dict, curr_epoch = curr_epoch, dataset = dataset, surv_est = surv_est, bootstrap = bootstrap, filename_suffix = filename_suffix, event_time_horizon = (min_event_time, max_event_time, tp_res), plot_survival_curves = plot_survival_curves, validation = validation, feat_names = feat_names, n_events = n_events, c_index_horizon=c_index_horizon)
 	print('====================================================')
 	print('\n')
 	
@@ -537,18 +540,15 @@ def compute_loss_all_batches(model, train_dataloader, valid_dataloader, params_d
 		# load previous records 
 		model_performance_total = []
 		for event_idx in range(n_events):
-			if n_events > 1:
-				c_idx, ibs, auc, mean_auc = perf_dic[event_idx]['mean_c_idx'], perf_dic[event_idx]['ibs'], perf_dic[event_idx]['auc'], perf_dic[event_idx]['mean_auc'] #quantile_perf_dic['point_ests']['mean_auc']
-			else:
-				c_idx, ibs, auc, mean_auc = perf_dic['c_idx'], perf_dic['ibs'], perf_dic['auc'], perf_dic['mean_auc'] #quantile_perf_dic['point_ests']['mean_auc']
+			summary = perf_dic[event_idx] if n_events > 1 else perf_dic
+			c_idx = summary['mean_c_idx' if n_events > 1 else 'c_idx']
+			ibs, mean_auc = summary['ibs'], summary['mean_auc']
 
 			try:
 				with open('model_performance/' + filename_suffix + '/' + 'model_performance_' + str(event_idx) + '_' + filename_suffix + '.npy', 'rb') as f:
 					model_performance = np.load(f)
-				if bootstrap: # once bootstrap set to true, ibs and auc are dic
-					model_performance = [np.append(model_performance[0], c_idx), np.append(model_performance[1], ibs), np.append(model_performance[2], auc), np.append(model_performance[3], reconstr_loss), np.append(model_performance[4], survival_loss)] # concodrance, ibs
-				else:
-					model_performance = [np.append(model_performance[0], c_idx), np.append(model_performance[1], ibs), np.append(model_performance[2], mean_auc), np.append(model_performance[3], reconstr_loss), np.append(model_performance[4], survival_loss)] # concodrance, ibs
+				# History slot 2 always holds the primary selection metric, even with bootstrap.
+				model_performance = [np.append(model_performance[0], c_idx), np.append(model_performance[1], ibs), np.append(model_performance[2], mean_auc), np.append(model_performance[3], reconstr_loss), np.append(model_performance[4], survival_loss)]
 				# export model performance as df
 				df_result = pd.DataFrame(model_performance, index = ['c_idx', 'ibs', 'mean_auc', 'reconstr_loss', 'survival_loss'])
 				df_result.to_csv('model_performance/' + filename_suffix + '/' + 'df_model_performance_'  + str(event_idx) + '_' + filename_suffix + '.csv')
@@ -557,12 +557,8 @@ def compute_loss_all_batches(model, train_dataloader, valid_dataloader, params_d
 				model_performance[0].append(c_idx) # concodrance
 				model_performance[3].append(reconstr_loss)
 				model_performance[4].append(survival_loss)
-				if bootstrap: 
-					model_performance[1].append(ibs) # ibs
-					model_performance[2].append(auc) # mean auc
-				else:
-					model_performance[1].append(ibs) # ibs
-					model_performance[2].append(mean_auc) # mean auc
+				model_performance[1].append(ibs)
+				model_performance[2].append(mean_auc)
 			# locally store current performance
 			with open('model_performance/' + filename_suffix + '/' + 'model_performance_' + str(event_idx) + '_' + filename_suffix + '.npy', 'wb') as f:
 				np.save(f, model_performance)
@@ -583,6 +579,8 @@ def compute_loss_all_batches(model, train_dataloader, valid_dataloader, params_d
 				np.save(f, model_performance_quantile)
 
 		model_performance_oi = model_performance_total[0] # choose the primary event of interest
+		if not np.isfinite(model_performance_oi[2]).all():
+			raise ValueError("Checkpoint selection requires finite primary mean AUC")
 		best_auc_index = np.argmax(model_performance_oi[2])
 		print('Best iteration so far wrt. mean AUC : ', best_auc_index + 1)
 		# store the latest model for a general checkpoint
@@ -1132,131 +1130,231 @@ def compute_integrated_brier_score(surv_prob, data_train_tuple, data_test_tuple,
 	else:
 		return ibs
 
+def _metric_vector(values, name, column=False):
+	"""Move metric inputs to CPU without flattening a subject or cause axis."""
+	if isinstance(values, (list, tuple)) and values and torch.is_tensor(values[0]):
+		values = torch.stack(values)
+	if torch.is_tensor(values):
+		values = values.detach().cpu().numpy()
+	values = np.asarray(values)
+	if column and values.ndim == 2 and values.shape[1] == 1:
+		values = values[:, 0]
+	if values.ndim != 1 or values.dtype.kind not in 'biuf' or not np.isfinite(values).all():
+		raise ValueError(name + " must be a finite numeric vector")
+	return values
+
+
+def _metric_outcomes(labels, times, n_events):
+	labels = _metric_vector(labels, "Event labels", column=True)
+	times = _metric_vector(times, "Remaining follow-up")
+	if not len(times) or len(labels) != len(times) or (times <= 0).any():
+		raise ValueError("Each label needs one positive remaining follow-up time")
+	if not np.isin(labels, np.arange(n_events + 1)).all():
+		raise ValueError("Unexpected event label")
+	return labels, times
+
+
+def _metric_ids(ids, n):
+	keys = np.asarray(ids, dtype=object)
+	if (keys.ndim != 1 or len(keys) != n or
+			any(not np.isscalar(k) or pd.isna(k) or not str(k).strip() for k in keys) or
+			len(set(keys)) != n):
+		raise ValueError("Expected one unique, nonblank ID per subject")
+	return keys
+
+
+def _probability_curves(curves, n, increasing):
+	if curves is None or len(curves) != n:
+		raise ValueError("Expected one probability curve per subject")
+	rows = []
+	for curve in curves:
+		row = _metric_vector(curve, "Probability curve")
+		tol = 1e-5 if row.dtype.itemsize <= 4 else 1e-12
+		if (row < -tol).any() or (row > 1 + tol).any():
+			raise ValueError("Probabilities must be in [0, 1]")
+		left, right = (row[:-1], row[1:]) if increasing else (row[1:], row[:-1])
+		if (left > right + tol).any():
+			raise ValueError("Expected nondecreasing incidence or nonincreasing survival")
+		rows.append(row)
+	return rows
+
+
+def _quantile_outcomes(data):
+	# For competing risks these are binary flags for one cause. Competitors
+	# are censored at their first-event time under the legacy AUC/Brier rule.
+	labels, times = _metric_outcomes(data[0], data[1], 1)
+	last = _metric_vector(data[2], "Final visits")
+	if len(last) != len(times) or not labels.any():
+		raise ValueError("Quantile evaluation needs aligned visits and observed events")
+	events = np.empty(len(times), dtype=[('event', bool), ('time', np.float64)])
+	events['event'], events['time'] = labels, times
+	return events, last
+
+
 def get_performance_at_quantiles(surv_metric, data_train_tuple, data_test_tuple, event_idx = None, run_id = None, sample_ids = None, event_time_horizon = None, bootstrap = False, dataset = None, n_events = 1, ef_surv = False, cif = False, time_varying_metric = True, horizons = None):
+	"""Evaluate S or one cause's CIF at this cohort's event-time quantiles.
+
+	Curves are ordered like data_test_tuple and start at the final visit.
+	At q completed bins, offset q-1 is sufficient even for a length-q curve.
 	"""
-	This function evaluates the model's performance for a chosen event of interest
+	train, _ = _quantile_outcomes(data_train_tuple)
+	test, last = _quantile_outcomes(data_test_tuple)
+	curves = _probability_curves(surv_metric, len(test), increasing=n_events > 1)
+	if sample_ids is not None:
+		_metric_ids(sample_ids, len(test))
+	defaults = [0.25, 0.375, 0.5, 0.625, 0.75]
+	horizons = _metric_vector(defaults if horizons is None else horizons, "Quantiles")
+	if len(horizons) < 2 or (horizons[1:] <= horizons[:-1]).any():
+		raise ValueError("Expected increasing quantiles for the integrated window")
+	quantile_times = [int(q) for q in np.quantile(test['time'][test['event']], horizons)]
+	lo, hi = quantile_times[0], quantile_times[-1]
+	if lo < 1 or hi - lo < 2:
+		raise ValueError("Integrated scores need at least two positive time bins")
+	print("Remaining follow-up quantiles in bins", quantile_times)
 
-	-- Input --
-	surv_metric : relevent metric for evaluation
-				  i) when ef_surv (effect-free survival set to true), ef_surv_prob
-				  ii) when not ef_surv, cause specific CIF
-				  iii) in a single risk, surv_prob
+	# Keep the old keys. Subgroup Brier and per-quantile C are uncomputed.
+	stats = {key: dict.fromkeys(defaults, np.nan)
+			 for key in ('num_samples', 'auc', 'bs', 'bs_censored', 'bs_uncensored', 'c_idx')}
+	stats['quantile_times'] = dict(zip(horizons, quantile_times))
+	bootstrap_inputs = {}
+	lengths = np.array([len(row) for row in curves])
+	for quant, q in stats['quantile_times'].items():
+		eligible = np.flatnonzero(lengths >= q)
+		events = test[eligible]
+		if not (events['event'] & (events['time'] <= q)).any() or not (events['time'] > q).any():
+			raise ValueError("AUC requires an eligible case and control at each quantile")
+		point = np.asarray([curves[i][q - 1] for i in eligible])
+		stats['num_samples'][quant] = len(eligible)
+		_performance_at_quantiles(stats, train, events, point, events['event'], events['time'],
+								  last[eligible], bootstrap_inputs, [], quant, quant_time=q,
+								  ef_surv=ef_surv, n_events=n_events)
 
-	data_train_tuple : (event_ind, time to event, last observation time)
-	data_test_tuple : (event_ind, time to event, last observation time)
-	event_time_horizon : (min prediction window, max prediction window, time point resolution)
-
-	-- Output --
-	If boostrap set to true
-	test_stat_dic : dictionary of scores across different quantiles
-	sampled_ses_dic : dictionary of standard errors of scores across different quantiles
-	conf_ints_dic : dictionary of 95% confidence intervals of scores across different quantiles
-
-	else
-	test_stat_dic
-	"""
-
-	# Specify horizons
-	# when computing quantiles, get time-to-event from the entry 
-	if horizons is None:
-		horizons = [0.25, 0.375, 0.5, 0.625, 0.75]
-	max_pred_window = event_time_horizon[1]
-	# remaining time-to-event quantiles
-	# main assumption here is that lst obs measurement is more or less ovelapping with sequence date
-	test_quantile_times = np.asarray([int(val) for val in np.quantile([t_ for t_, e_ in zip(data_test_tuple[1], data_test_tuple[0]) if e_[-1] == 1], horizons)])
-	print('remaining time-to-event in validation/test set [25%, 37.5%, 50%, 62.5%, 75%] percentiles : ', test_quantile_times)
-	
-	# create test stat dic
-	test_stat_dic = {'num_samples' : {0.25 : 0.0, 0.375 : 0.0, 0.5 : 0.0, 0.625 : 0.0, 0.75 : 0.0},
-					 'auc' : {0.25 : 0.0, 0.375 : 0.0, 0.5 : 0.0, 0.625 : 0.0, 0.75 : 0.0}, 
-					 'bs' : {0.25 : 0.0, 0.375 : 0.0, 0.5 : 0.0, 0.625 : 0.0, 0.75 : 0.0}, 
-					 'bs_censored' : {0.25 : 0.0, 0.375 : 0.0, 0.5 : 0.0, 0.625 : 0.0, 0.75 : 0.0}, 
-					 'bs_uncensored' : {0.25 : 0.0, 0.375 : 0.0, 0.5 : 0.0, 0.625 : 0.0, 0.75 : 0.0}, 
-					 'c_idx' : {0.25 : 0.0, 0.375 : 0.0, 0.5 : 0.0, 0.625 : 0.0, 0.75 : 0.0}}
-	
-	last_observed_points_train = data_train_tuple[2]
-	last_observed_points = data_test_tuple[2]
-	quant_to_event_oi_train_test_surv_dict = {}
-	
-	for quant_time, quant in zip(test_quantile_times, horizons):
-		surv_metric_oi = []; surv_metric_oi_cum = []; eligible_indices = []
-		for idx, (surv_ind, last_obs_t) in enumerate(zip(surv_metric, data_test_tuple[2])):
-			try:
-				last_obs_t_int = int(last_obs_t.cpu().numpy())
-			except:
-				last_obs_t_int = int(last_obs_t)
-			if quant_time < len(surv_ind):
-				surv_metric_oi.append(surv_ind[quant_time])
-				eligible_indices.append(idx)
-
-		surv_metric_oi = np.asarray(surv_metric_oi)
-		# surv_metric_oi_cum = np.asarray(surv_metric_oi_cum)
-
-		train_events_oi = data_train_tuple[0]#
-		train_remain_tte_oi = data_train_tuple[1]#
-
-		test_events_oi = data_test_tuple[0][eligible_indices]
-		test_reamain_tte_oi = data_test_tuple[1][eligible_indices]
-
-		last_observed_points_oi = np.asarray(last_observed_points)[eligible_indices]
-
-		num_samples_train = len(train_events_oi)
-		event_oi_train = np.empty(dtype=[('event', bool), ('time', np.float64)], shape=num_samples_train)
-		event_oi_train['event'] = [bool(event_ind_ == 1) for event_ind_ in train_events_oi]
-		event_oi_train['time'] = [float(event_time_) for event_time_ in train_remain_tte_oi]
-
-		num_samples = len(test_events_oi)
-		event_oi = np.empty(dtype=[('event', bool), ('time', np.float64)], shape=num_samples)
-		event_oi['event'] = [bool(event_ind_ == 1) for event_ind_ in test_events_oi]
-		event_oi['time'] = [float(event_time_) for event_time_ in test_reamain_tte_oi]
-		test_stat_dic['num_samples'][quant] = num_samples
-		
-		test_stat_dic, quant_to_event_oi_train_test_surv_dict = _performance_at_quantiles(test_stat_dic, event_oi_train, event_oi, surv_metric_oi, test_events_oi, test_reamain_tte_oi, last_observed_points_oi, quant_to_event_oi_train_test_surv_dict = quant_to_event_oi_train_test_surv_dict, surv_metric_oi_cum = surv_metric_oi_cum, quant = quant, quant_time = quant_time, max_pred_window = max_pred_window, ef_surv = ef_surv, n_events = n_events)
-		
-		if quant == 0.75:
-			times_oi = np.arange(test_quantile_times[0], test_quantile_times[-1])
-			surv_metric_total = []
-			for idx, surv_ind_ in enumerate(surv_metric):
-				if idx in eligible_indices:
-					surv_metric_total.append(surv_ind_[test_quantile_times[0]:test_quantile_times[-1]])
-			# 25 - 76 percentiles
-			if n_events == 1:
-				auc, mean_auc = cumulative_dynamic_auc(event_oi_train, event_oi, 1-np.asarray(surv_metric_total), times_oi)
-				ibs = integrated_brier_score(event_oi_train, event_oi, np.asarray(surv_metric_total), times_oi)
-			else:
-				auc, mean_auc = cumulative_dynamic_auc(event_oi_train, event_oi, np.asarray(surv_metric_total), times_oi)
-				ibs = integrated_brier_score(event_oi_train, event_oi, 1 - np.asarray(surv_metric_total), times_oi)
-				# breakpoint()
-	# if not ef_surv:
-	test_stat_dic['mean_auc'] = mean_auc
-	test_stat_dic['ibs'] = ibs
-	# else:
-	# 	test_stat_dic['mean_bs_ef'] = np.mean([bs for bs in test_stat_dic['bs'].values()])
-	
-	display_performance_at_quantiles(test_stat_dic, ef_surv = ef_surv, n_events = n_events)
+	# Use the upper quantile's cohort throughout [lo, hi), as before.
+	if not (events['event'] & (events['time'] <= lo)).any():
+		raise ValueError("Integrated AUC lacks cases at the start of the window")
+	times = np.arange(lo, hi)
+	matrix = np.stack([curves[i][lo - 1:hi - 1] for i in eligible])
+	if matrix.shape != (len(events), len(times)):
+		raise ValueError("Integrated predictions do not match subjects and time bins")
+	risk, survival = (1 - matrix, matrix) if n_events == 1 else (matrix, 1 - matrix)
+	auc, mean_auc = cumulative_dynamic_auc(train, events, risk, times)
+	ibs = integrated_brier_score(train, events, survival, times)
+	if not np.isfinite(auc).all() or not np.isfinite([mean_auc, ibs]).all():
+		raise ValueError("Undefined integrated AUC or Brier score")
+	stats['mean_auc'], stats['ibs'] = mean_auc, ibs
+	display_performance_at_quantiles(stats, ef_surv=ef_surv, n_events=n_events)
 	if bootstrap:
-		sampled_ses_dic = perform_bootstrap_quantile(test_stat_dic, quant_to_event_oi_train_test_surv_dict, ef_surv = ef_surv, max_pred_window = event_time_horizon[1])																
-		return test_stat_dic, sampled_ses_dic
-	else:
-		return test_stat_dic, None
+		return stats, perform_bootstrap_quantile(stats, bootstrap_inputs, ef_surv=ef_surv,
+												 max_pred_window=event_time_horizon[1])
+	return stats, None
 
-def get_performance_results(model, results, batch_dict_train, batch_dict, event_time_horizon = None, curr_epoch = None, dataset = None, surv_est = None, bootstrap = False, filename_suffix = None, plot_survival_curves = False, validation = False, plot = False, feat_names = None, high_prop_feats_idx = None, n_events = 1, compute_cont_metric = False):
+def _aligned_curves(survival, cifs, sample_ids, prediction_ids):
+	"""Match explicit prediction keys to outcome order before selecting any cohort."""
+	try:
+		n = len(survival)
+		if cifs is not None and (len(cifs) != 2 or any(len(axis) != n for axis in cifs)):
+			raise ValueError("Expected CIF axes [two causes][subjects][intervals]")
+	except TypeError:
+		raise ValueError("Expected a sequence of curves for survival and each cause") from None
+	if sample_ids is not None:
+		sample_ids = _metric_ids(sample_ids, n)
+	if prediction_ids is None:
+		return survival, cifs
+	keys = _metric_ids(prediction_ids, n)
+	if sample_ids is None or set(keys) != set(sample_ids):
+		raise ValueError("Prediction and outcome IDs must match exactly")
+	positions = {key: i for i, key in enumerate(keys)}
+	order = [positions[key] for key in sample_ids]
+	survival = [survival[i] for i in order]
+	if cifs is not None:
+		cifs = [[axis[i] for i in order] for axis in cifs]
+	return survival, cifs
+
+
+def compute_harrell_c(survival, remaining_time, labels, cs_cif_total=None,
+					  c_index_horizon=DEFAULT_C_INDEX_HORIZON, sample_ids=None, prediction_ids=None):
+	"""Harrell's C with follow-up capped at h bins after prediction.
+
+	Use survival for a single outcome or the secondary first-event composite.
+	For cause k, rank by its CIF at h and censor competitors at their actual
+	first-event time. Labels are 0 (censored), 1 or 2. Rows must be in outcome
+	order unless both ID vectors are supplied. All subjects must cover h.
+	"""
+	if isinstance(c_index_horizon, bool) or not isinstance(c_index_horizon, (int, np.integer)) or c_index_horizon < 1:
+		raise ValueError("c_index_horizon must be a positive integer in bins")
+	h = int(c_index_horizon)
+	k = 1 if cs_cif_total is None else 2
+	cause, t = _metric_outcomes(labels, remaining_time, k)
+	survival, cifs = _aligned_curves(survival, cs_cif_total, sample_ids, prediction_ids)
+	s = _probability_curves(survival, len(t), increasing=False)
+	if k == 2:
+		f1, f2 = [_probability_curves(axis, len(t), increasing=True) for axis in cifs]
+		for row, first, second in zip(s, f1, f2):
+			if not len(row) == len(first) == len(second):
+				raise ValueError("Survival and CIF lengths must agree within each subject")
+			tol = 5e-5 if min(x.dtype.itemsize for x in (row, first, second)) <= 4 else 1e-12
+			if row.dtype == first.dtype == second.dtype == np.float32:
+				# Prior survival weights each interval's mass error by at most one.
+				# Allow one float32 epsilon per bin, capped even on long curves.
+				bins = np.arange(1, len(row) + 1)
+				tol = np.clip(bins * np.finfo(np.float32).eps, tol, 1e-4)
+			if (np.abs(np.add(row, first, dtype=float) + second - 1) > tol).any():
+				raise ValueError("Survival plus the two CIFs must equal one")
+
+	coverage = sum(len(row) >= h for row in s)
+	summary = dict(c_idx_horizon=h, c_idx_coverage=coverage)
+	# Define events before capping, so a later event remains censored at h.
+	t_cap, by_h = np.minimum(t, h), t <= h
+
+	def score(name, curves, event, direction):
+		value, reason = np.nan, None
+		if coverage < len(t):
+			reason = "insufficient curve coverage ({}/{})".format(coverage, len(t))
+		else:
+			# Lifelines assigns longer survival to higher scores, hence negative CIF.
+			ranking = direction * np.asarray([row[h - 1] for row in curves], dtype=float)
+			try:
+				value = concordance_index(t_cap, ranking, event & by_h)
+			except ZeroDivisionError:
+				reason = "no comparable pairs"
+		summary[name] = value
+		summary[name + '_reason'] = reason
+
+	if k == 1:
+		score('c_idx', s, cause == 1, 1)
+	else:
+		score('c_idx_event_1', f1, cause == 1, -1)
+		score('c_idx_event_2', f2, cause == 2, -1)
+		score('c_idx_any', s, cause != 0, 1)
+	return summary
+
+
+def get_performance_results(model, results, batch_dict_train, batch_dict, event_time_horizon = None, curr_epoch = None, dataset = None, surv_est = None, bootstrap = False, filename_suffix = None, plot_survival_curves = False, validation = False, plot = False, feat_names = None, high_prop_feats_idx = None, n_events = 1, compute_cont_metric = False, c_index_horizon=DEFAULT_C_INDEX_HORIZON):
+	"""Return validation summaries in tuple slot 2, in the existing cause order.
+
+	For two events, mean_c_idx is the legacy name for each cause's single
+	fixed-horizon C. The primary dictionary also carries the composite c_idx_any.
+	The scalar auc field aliases mean_auc for compatibility.
+	"""
 	
 	min_event_time = event_time_horizon[0]; max_event_time = event_time_horizon[1]; tp_res = event_time_horizon[2]
-	num_samples = len(batch_dict['sample_ids'])
-	
-
 	last_observed_points = batch_dict['end_of_obs_idx']
-	event_ind = [int(val[0]) for val in batch_dict['labels'].cpu().numpy()]
 	remaining_time_to_event = batch_dict['remaining_time_to_event']
-	
-	data_train_tuple = (batch_dict_train['labels'], batch_dict_train['remaining_time_to_event'], batch_dict_train['end_of_obs_idx'])
-	data_test_tuple = (batch_dict['labels'], batch_dict['remaining_time_to_event'], last_observed_points)
-	
+	labels = _metric_vector(batch_dict['labels'], "Event labels", column=True)
+	train_labels, train_times = _metric_outcomes(batch_dict_train['labels'], batch_dict_train['remaining_time_to_event'], n_events)
+	if batch_dict_train.get('sample_ids') is not None:
+		_metric_ids(batch_dict_train['sample_ids'], len(train_times))
+	data_train_tuple = (train_labels, train_times, batch_dict_train['end_of_obs_idx'])
+	data_test_tuple = (labels, remaining_time_to_event, last_observed_points)
+
 	if surv_est == 'Hazard': # non-parametrics
+		curves = compute_survival_curves(results, batch_dict, batch_dict_train, last_observed_points, surv_est=surv_est, n_events=n_events)
+		surv_prob, cs_cif_total = (curves, None) if n_events == 1 else curves
+		concordance = compute_harrell_c(surv_prob, remaining_time_to_event, labels,
+										cs_cif_total, c_index_horizon, batch_dict.get('sample_ids'))
+		print("Harrell C at fixed horizon in bins" if n_events == 1 else
+			  "Harrell C in bins (CIF rankings, competitors censored, secondary composite)", concordance)
 		if n_events == 1:
-			# compuute survival prob :
-			surv_prob = compute_survival_curves(results, batch_dict, batch_dict_train, last_observed_points, surv_est = surv_est, n_events = n_events)
 			# get performances at quantiles :
 			quantile_perf_dic = {}
 			test_stat_dic, sampled_ses_dic = get_performance_at_quantiles(surv_prob, data_train_tuple, data_test_tuple, bootstrap = False, event_time_horizon = (min_event_time, max_event_time, tp_res), dataset = dataset)
@@ -1265,23 +1363,18 @@ def get_performance_results(model, results, batch_dict_train, batch_dict, event_
 			quantile_perf_dic['bootstrap_ses'] = sampled_ses_dic
 			# quantile_perf_dic['bootstrap_cis'] = conf_ints_dic
 
-			perf_dic = {}
-			perf_dic['auc'] = 0.0 # zeros are put as dummies
-			perf_dic['mean_auc'] = test_stat_dic['mean_auc']
-			perf_dic['ibs'] = 0.0
-
-			perf_dic['c_idx'] = 0.0
+			perf_dic = dict(concordance, auc=test_stat_dic['mean_auc'], mean_auc=test_stat_dic['mean_auc'],
+							ibs=test_stat_dic['ibs'])
 		else:
-			# compuute survival prob :
-			ef_surv_prob, cs_cif_total = compute_survival_curves(results, batch_dict, batch_dict_train, last_observed_points, surv_est = surv_est, n_events = n_events)
+			ef_surv_prob = surv_prob
 
 			perf_dic_list = []; quantile_perf_dic_list = []
 			for idx_, cs_cif_ in enumerate(cs_cif_total):
 				print('----------------------------------------------------')
 				print('outcome : ', idx_ + 1)
 				# for model evaluation
-				data_train_tuple = (batch_dict_train['labels'] == idx_ + 1, batch_dict_train['remaining_time_to_event'], batch_dict_train['end_of_obs_idx'])
-				data_test_tuple = (batch_dict['labels'] == idx_ + 1, batch_dict['remaining_time_to_event'], last_observed_points)
+				data_train_tuple = (train_labels == idx_ + 1, train_times, batch_dict_train['end_of_obs_idx'])
+				data_test_tuple = (labels == idx_ + 1, remaining_time_to_event, last_observed_points)
 				# get performances at quantiles :
 				quantile_perf_dic = {}
 				with warnings.catch_warnings():
@@ -1294,11 +1387,12 @@ def get_performance_results(model, results, batch_dict_train, batch_dict, event_
 				quantile_perf_dic['bootstrap_ses'] = sampled_ses_dic
 				quantile_perf_dic_list.append(quantile_perf_dic)
 
-				perf_dic = {}
-				perf_dic['mean_c_idx'] = 0.0
-				perf_dic['mean_auc'] = test_stat_dic['mean_auc']
-				perf_dic['auc'] = 0.0 # zeros are put as dummies
-				perf_dic['ibs'] = test_stat_dic['ibs']
+				key = 'c_idx_event_' + str(idx_ + 1)
+				perf_dic = dict(mean_c_idx=concordance[key], c_idx_reason=concordance[key + '_reason'],
+								c_idx_horizon=concordance['c_idx_horizon'], c_idx_coverage=concordance['c_idx_coverage'],
+								auc=test_stat_dic['mean_auc'], mean_auc=test_stat_dic['mean_auc'], ibs=test_stat_dic['ibs'])
+				if idx_ == 0:
+					perf_dic.update(c_idx_any=concordance['c_idx_any'], c_idx_any_reason=concordance['c_idx_any_reason'])
 				perf_dic_list.append(perf_dic)
 			# event free survival metric
 			# data_train_tuple = (batch_dict_train['labels'] != 0, batch_dict_train['remaining_time_to_event'], batch_dict_train['end_of_obs_idx'])
@@ -1878,10 +1972,16 @@ def get_survival_likelihood(hazards_y, batch_dict, include_aug_loss = False, eps
 		raise NotImplementedError
 
 def compute_survival_curves(results, batch_dict, batch_dict_train, last_observed_points, surv_est = None, tp_res = 1, max_time_window = None, filename_suffix = None, validation = False, dataset = None, events_info_train_tuple = None, n_events = 1):
-	"""
-	Non-parametrically estimate survival prob.
-	"""
+	"""Offset 0 includes the first interval starting at the final visit."""
 	if surv_est == 'Hazard':
+		hazards = results['hazards_y'][0]
+		starts = batch_dict['pred_horizon_idx']
+		channels = 1 if n_events == 1 else n_events + 1
+		if not ((hazards.ndim == 2 and n_events == 1) or
+				(hazards.ndim == 3 and hazards.size(2) == channels)):
+			raise ValueError("Hazard channels must match the number of events")
+		if len(starts) != len(hazards) or any(b < 0 or b >= hazards.size(1) for b, _ in starts):
+			raise ValueError("Expected one valid prediction start per hazard curve")
 		if n_events == 1:
 			hazards_y_oi = results['hazards_y'][0]
 			surv_prob_total = []
@@ -1926,10 +2026,24 @@ def divide_list(l, n):
 		list_split.append(l[i:i+n])
 	return list_split
 
-def eval_model(model_info, batch_dict, surv_prob, df_perf_result = None, cs_cif_total = None, run_id = None, min_event_time = 1, max_pred_window = 700, tp_res = 1, n_events = 1, filename_hyp_tuning = 'default', dataset = 'general', idx = None, missing_rate = 0.0):
+def eval_model(model_info, batch_dict, surv_prob, df_perf_result = None, cs_cif_total = None, run_id = None, min_event_time = 1, max_pred_window = 700, tp_res = 1, n_events = 1, filename_hyp_tuning = 'default', dataset = 'general', idx = None, missing_rate = 0.0, c_index_horizon=DEFAULT_C_INDEX_HORIZON, prediction_ids=None):
+	"""Append horizon, coverage and Harrell C to the legacy evaluation table.
+
+	Curves follow batch order unless prediction_ids supplies the corresponding
+	keys. For two events, c_idx_event_k ranks by CIF with competing events
+	censored. c_idx_any ranks by event-free survival. Follow-up is capped at h.
+	"""
+	if n_events not in (1, 2) or (n_events == 2) != (cs_cif_total is not None):
+		raise ValueError("Two-event evaluation requires two cause-major CIF arrays")
+	surv_prob, cs_cif_total = _aligned_curves(surv_prob, cs_cif_total, batch_dict.get('sample_ids'), prediction_ids)
+	labels = _metric_vector(batch_dict['labels'], "Event labels", column=True)
+	times = batch_dict['remaining_time_to_event']
+	concordance = compute_harrell_c(surv_prob, times, labels, cs_cif_total, c_index_horizon)
+	_, train_labels, train_times, train_last = model_info['events_info_train_tuple']
+	train_labels, train_times = _metric_outcomes(train_labels, train_times, n_events)
 	if n_events == 1:
-		data_train_tuple = (model_info['events_info_train_tuple'][1], model_info['events_info_train_tuple'][2], model_info['events_info_train_tuple'][3])
-		data_test_tuple = (batch_dict['labels'], batch_dict['remaining_time_to_event'], batch_dict['end_of_obs_idx'])
+		data_train_tuple = (train_labels, train_times, train_last)
+		data_test_tuple = (labels, times, batch_dict['end_of_obs_idx'])
 
 		idx_res = 0
 		df_test_result_comp = pd.DataFrame([], index = [idx_res], columns = ['param_set', 'best_epoch', 'ibs', 'mean_auc', 'bs 25 percentile', 'bs 25 percentile se', 'bs 50 percentile', 'bs 50 percentile se', 'bs 75 percentile', 'bs 75 percentile se', 'auc 25 percentile', 'auc 25 percentile se', 'auc 50 percentile', 'auc 50 percentile se', 'auc 75 percentile', 'auc 75 percentile se'])
@@ -2005,10 +2119,10 @@ def eval_model(model_info, batch_dict, surv_prob, df_perf_result = None, cs_cif_
 			print('---------------------------------------------------')
 			print('outcome : ', idx_ + 1)
 			# for model evaluation
-			data_train_tuple = (model_info['events_info_train_tuple'][1] == idx_ + 1, model_info['events_info_train_tuple'][2], model_info['events_info_train_tuple'][3])
-			data_test_tuple = (batch_dict['labels'] == idx_ + 1, batch_dict['remaining_time_to_event'], batch_dict['end_of_obs_idx'])
+			data_train_tuple = (train_labels == idx_ + 1, train_times, train_last)
+			data_test_tuple = (labels == idx_ + 1, times, batch_dict['end_of_obs_idx'])
 			# get performances at quantiles :
-			test_stat_dic, sampled_ses_dic = get_performance_at_quantiles(cs_cif_, data_train_tuple, data_test_tuple, event_idx = idx_, run_id = run_id, sample_ids = np.asarray(batch_dict['sample_ids']), bootstrap = True, event_time_horizon = (min_event_time, max_pred_window, tp_res), dataset = dataset, n_events = n_events, horizons = horizons)
+			test_stat_dic, sampled_ses_dic = get_performance_at_quantiles(cs_cif_, data_train_tuple, data_test_tuple, event_idx = idx_, run_id = run_id, sample_ids = batch_dict.get('sample_ids'), bootstrap = True, event_time_horizon = (min_event_time, max_pred_window, tp_res), dataset = dataset, n_events = n_events, horizons = horizons)
 			# breakpoint()
 			for metric, sub_dict in test_stat_dic.items():
 				for quant in horizons:
@@ -2029,6 +2143,8 @@ def eval_model(model_info, batch_dict, surv_prob, df_perf_result = None, cs_cif_
 			df_test_result_comp.at[0, 'mean_auc_event_' + str(idx_+1)] = np.round(test_stat_dic['mean_auc'],4)
 			df_test_result_comp.at[0, 'ibs_event_' + str(idx_+1)] = np.round(test_stat_dic['ibs'],4)
 	# breakpoint()
+	for key, value in concordance.items():
+		df_test_result_comp[key] = value
 	return df_test_result_comp
 			
 def remove_timepoints_wo_obs(batch_dict):
@@ -2125,28 +2241,7 @@ def get_cs_rmft_metric(cs_cif_cum, pred_window = 180, max_time = 700, last_obser
 
 def _performance_at_quantiles(test_stat_dic, event_oi_train, event_oi, surv_metric_oi, test_events_oi, test_reamain_tte_oi, last_observed_points_oi, quant_to_event_oi_train_test_surv_dict = None, surv_metric_oi_cum = None, quant = None, horizons = None, quant_time = None, max_pred_window = None, time_varying_metric = False, remain_test_quantile_times = None, ef_surv = False, n_events = 1):
 
-	# Get performance for censored and uncensored separately
-	censored_idx = []; censored_time_list = []; uncensored_idx = []; uncensored_time_list = []
-	for idx, (event_ind, remaining_tte) in enumerate(zip(test_events_oi.reshape(-1).cpu().numpy(), test_reamain_tte_oi)):
-		if event_ind == 0:
-			# cesnored
-			censored_idx.append(idx)
-			censored_time_list.append(remaining_tte)
-		else:
-			# uncesnored
-			uncensored_idx.append(idx)
-			uncensored_time_list.append(remaining_tte)
-	
-	# configure arrays for computing the eval metric
-	# censored :
-	event_oi_censored = np.empty(dtype=[('event', bool), ('time', np.float64)], shape=len(censored_time_list))
-	event_oi_censored['event'] = np.zeros(len(censored_time_list))
-	event_oi_censored['time'] = censored_time_list
-
-	# uncensored :
-	event_oi_uncensored = np.empty(dtype=[('event', bool), ('time', np.float64)], shape=len(uncensored_time_list))
-	event_oi_uncensored['event'] = np.ones(len(uncensored_time_list))
-	event_oi_uncensored['time'] = uncensored_time_list
+	# Subgroup scores are not estimated by this path.
 
 	if n_events == 1:
 		bs = brier_score(event_oi_train, event_oi, surv_metric_oi, quant_time)[1][0]
@@ -2161,7 +2256,9 @@ def _performance_at_quantiles(test_stat_dic, event_oi_train, event_oi, surv_metr
 		# In multiple events, we get {c, auc, mean_auc} and {bs}, separately 
 		auc, mean_auc = cumulative_dynamic_auc(event_oi_train, event_oi, surv_metric_oi, quant_time)
 
-	# this dictionary is used for bootstrap
+	if not np.isfinite([auc[0], bs]).all():
+		raise ValueError("Undefined point AUC or Brier score")
+	# Bootstrap receives the same aligned risk values as point AUC.
 	quant_to_event_oi_train_test_surv_dict[quant] = (event_oi_train, event_oi, surv_metric_oi, quant_time, surv_metric_oi_cum if not ef_surv else None, last_observed_points_oi)
 	# populate the dict with results
 	test_stat_dic['bs'][quant] = bs
