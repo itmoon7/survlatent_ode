@@ -469,6 +469,36 @@ def subsample_observed_data(data_dict, n_tp_to_sample = None, n_points_to_cut = 
 DEFAULT_C_INDEX_HORIZON = 180  # Completed bins after prediction, independent of the absolute grid.
 
 
+def _save_selected_checkpoint(directory, epoch, mean_aucs, snapshot):
+	"""Retain the first primary AUC maximum across restarts. Publish from epoch 3."""
+	pending = os.path.join(directory, '.pending_best.pt')
+	best = os.path.join(directory, 'best_model.pt')
+	winner = int(np.argmax(mean_aucs)) + 1
+	print('Best iteration so far wrt. mean AUC : ', winner)
+	if len(mean_aucs) != epoch:
+		warnings.warn("Selected checkpoint unavailable: incomplete validation history", RuntimeWarning)
+		return
+
+	# np.argmax keeps the first tie. Only a strict improvement replaces it.
+	if winner == epoch:
+		selected = dict(snapshot, best_epoch=epoch)
+		if epoch < 3:
+			torch.save((mean_aucs[-1], selected), pending)
+			return
+	elif epoch < 3 or (epoch > 3 and os.path.isfile(best)):
+		return
+	else:
+		# A legacy resume may have the scores but no weights for the early winner.
+		score, selected = torch.load(pending, map_location='cpu') if os.path.isfile(pending) else (None, None)
+		if selected is None or selected['best_epoch'] != winner or score != mean_aucs[winner - 1]:
+			warnings.warn("Selected checkpoint unavailable: missing or stale winning state", RuntimeWarning)
+			return
+
+	torch.save(selected, best)
+	if os.path.isfile(pending):
+		os.remove(pending)
+
+
 def compute_loss_all_batches(model, train_dataloader, valid_dataloader, params_dic, n_batches_train, device,
 	n_latent_traj = 1, kl_coef = 1., 
 	max_samples_for_eval = None, plot_survival_curves = True, itr = None, 
@@ -537,6 +567,11 @@ def compute_loss_all_batches(model, train_dataloader, valid_dataloader, params_d
 	print('\n')
 	
 	if plot_concord_ibs_across_epoch:
+		directory = os.path.join('model_performance', filename_suffix)
+		# A fresh run must never append to another run's selection history.
+		if curr_epoch == 1 and any(os.path.exists(os.path.join(directory, name)) for name in
+				('model_performance_0_' + filename_suffix + '.npy', 'latest_model.pt', 'best_model.pt', '.pending_best.pt')):
+			raise FileExistsError("Existing validation history or checkpoint: resume or use a fresh run ID")
 		# load previous records 
 		model_performance_total = []
 		for event_idx in range(n_events):
@@ -581,23 +616,17 @@ def compute_loss_all_batches(model, train_dataloader, valid_dataloader, params_d
 		model_performance_oi = model_performance_total[0] # choose the primary event of interest
 		if not np.isfinite(model_performance_oi[2]).all():
 			raise ValueError("Checkpoint selection requires finite primary mean AUC")
-		best_auc_index = np.argmax(model_performance_oi[2])
-		print('Best iteration so far wrt. mean AUC : ', best_auc_index + 1)
 		# store the latest model for a general checkpoint
 		print('Storing the latest model...')
-		path = 'model_performance/' + filename_suffix + '/latest_model.pt'
+		path = os.path.join(directory, 'latest_model.pt')
 		print(path)
 
 		events_info_train_tuple = (batch_dict_train['event_times'], batch_dict_train['labels'], batch_dict_train['remaining_time_to_event'], batch_dict_train['end_of_obs_idx'])
-		torch.save({'params_dic': params_dic, 'max_obs_time' : batch_dict_train['max_obs_time'], 'min_max_data_tuple':min_max_data_tuple, 'events_info_train_tuple' : events_info_train_tuple, 'state_dict': model.state_dict(), 'itr' : itr, 'optimizer_state_dict': optimizer.state_dict()}, path)
-		print('\n')
-		if best_auc_index + 1 == curr_epoch and curr_epoch >= 3: # start saving the best performance model after 3 epochs
-			# print('Plotting reconst traj from the best model...')
-			# model.get_reconstruction_traj(results, batch_dict, filename_suffix = filename_suffix, curr_epoch = curr_epoch, feat_names = feat_names, min_event_time = min_event_time)
-			print('Storing the best model...')
-			path = 'model_performance/' + filename_suffix + '/best_model.pt'
-			events_info_train_tuple = (batch_dict_train['event_times'], batch_dict_train['labels'], batch_dict_train['remaining_time_to_event'], batch_dict_train['end_of_obs_idx'])
-			torch.save({'params_dic': params_dic, 'max_obs_time' : batch_dict_train['max_obs_time'], 'min_max_data_tuple':min_max_data_tuple, 'events_info_train_tuple' : events_info_train_tuple, 'state_dict': model.state_dict(), 'best_epoch' : curr_epoch}, path)
+		snapshot = dict(params_dic=params_dic, max_obs_time=batch_dict_train['max_obs_time'],
+						min_max_data_tuple=min_max_data_tuple, events_info_train_tuple=events_info_train_tuple,
+						state_dict=model.state_dict())
+		torch.save(dict(snapshot, itr=itr, optimizer_state_dict=optimizer.state_dict()), path)
+		_save_selected_checkpoint(directory, curr_epoch, model_performance_oi[2], snapshot)
 
 	return model_performance_oi
 
