@@ -26,6 +26,14 @@ To run the notebooks and code in this repository, we recommend setting up a Cond
 
 Now you can run the notebooks and scripts within this environment.
 
+### When prediction starts
+
+SurvLatent ODE starts each patient's survival prediction at their **last supplied observation**. Patients can have different numbers of visits and different prediction start times. Sort each patient's visits chronologically and keep their rows together.
+
+**Researchers are responsible for excluding future information.** Before preparing training or evaluation inputs, choose the prediction cutoff for each patient. Remove later visits and any feature values that were unavailable at the cutoff, including results reported later. Apply this rule before rounding timestamps into bins or fitting preprocessing statistics. Keep event and censoring information separate from input features.
+
+For example, if treatment starts on day 30 and visits occur on days 10, 30 and 60, exclude day 60 and use only information available by the treatment decision on day 30. If the last available visit was on day 20, prediction starts on day 20. Specifying a cutoff in your data preparation does not move prediction to day 30.
+
 ### Notebook Examples
 Our provided notebook examples demonstrate the application of the SurvLatent ODE model using the publicly available [Framingham](https://biolincc.nhlbi.nih.gov/media/teachingstudies/FHS_Teaching_Longitudinal_Data_Documentation_2021a.pdf?link_time=2022-02-03_18:20:47.023970) dataset, which aims to understand the etiology of cardiovascular disease.
 
