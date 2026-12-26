@@ -179,3 +179,101 @@ class CheckpointTests(unittest.TestCase):
         self.epoch = 0
         with self.assertRaises(FileExistsError):
             self.step(.4)
+
+
+class RunDirectoryTests(unittest.TestCase):
+    """Exercise the real save path from an initially empty working directory."""
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
+        stack.callback(os.chdir, os.getcwd())
+        os.chdir(tmp)
+        stack.enter_context(redirect_stdout(io.StringIO()))
+        stack.enter_context(redirect_stderr(io.StringIO()))
+        logger = logging.getLogger()
+        handlers, level = logger.handlers[:], logger.level
+
+        @stack.callback
+        def restore_logging():
+            for handler in logger.handlers[:]:
+                if handler not in handlers:
+                    logger.removeHandler(handler)
+                    handler.close()
+            logger.setLevel(level)
+
+        self.model = TinyModel()
+        self.score = stack.enter_context(patch.object(utils, "get_performance_results",
+                                                     side_effect=self.evaluate))
+
+    @staticmethod
+    def evaluate(*args, **kwargs):
+        # Stand in for validation's plot write without rendering a figure.
+        run = kwargs["filename_suffix"]
+        plot = Path("surv_curves", run, f"surv_curves_1_{run}_event_1.pdf")
+        plot.write_bytes(b"new plot")
+        return None, None, dict(mean_auc=.8, c_idx=.5, ibs=.2), {}
+
+    def train(self, run):
+        data = dict(n_train_batches=1, train_dataloader=iter([batch()]),
+                    train_dataloader_full_batch=iter([batch()]), valid_dataloader=iter([batch()]), attr=[])
+        utils.train_surv_model(self.model, data, dict(niters=1, lr=.1), device=torch.device("cpu"),
+                               run_id=run, max_pred_window=2)
+
+    def test_clean_start(self):
+        self.assertEqual(list(Path.cwd().iterdir()), [])
+        self.train("first")
+        folder = Path("model_performance/first")
+        self.assertIn("utils.py", Path("logs/utils_first.log").read_text())
+        self.assertTrue(Path("surv_curves/first/surv_curves_1_first_event_1.pdf").is_file())
+        self.assertEqual(torch.load(folder / "latest_model.pt", map_location="cpu")["itr"], 1)
+        self.assertTrue((folder / ".pending_best.pt").is_file())
+        self.assertFalse((folder / "best_model.pt").exists())
+
+    def test_empty_directories_and_distinct_runs(self):
+        for parent in ("model_performance", "surv_curves"):
+            Path(parent, "first").mkdir(parents=True)
+        self.train("first")
+        # A second fit in the same kernel must not append to the earlier log.
+        old = {p: p.read_bytes() for p in Path.cwd().rglob("*") if p.is_file()}
+        self.train("second")
+        self.assertTrue(Path("model_performance/second/latest_model.pt").is_file())
+        self.assertTrue(Path("logs/utils_second.log").is_file())
+        for path, contents in old.items():
+            self.assertEqual(path.read_bytes(), contents, path.name)
+
+    def test_collision_precedes_logging_training_and_validation(self):
+        Path("logs").mkdir()
+        for i, trigger in enumerate(("model_performance_0_old0.npy", "latest_model.pt",
+                                     "best_model.pt", ".pending_best.pt")):
+            with self.subTest(trigger=trigger):
+                run = f"old{i}"
+                mark = Path("model_performance", run, trigger)
+                log = Path("logs", f"utils_{run}.log")
+                plot = Path("surv_curves", run, f"surv_curves_1_{run}_event_1.pdf")
+                mark.parent.mkdir(parents=True)
+                plot.parent.mkdir(parents=True)
+                for path in (mark, log, plot):
+                    path.write_bytes(b"preserve")
+                weight = self.model.weight.item()
+                self.score.reset_mock()
+                with patch.object(utils, "get_logger", wraps=utils.get_logger) as logger, \
+                        patch.object(self.model, "compute_all_losses", wraps=self.model.compute_all_losses) as loss:
+                    with self.assertRaises(FileExistsError):
+                        self.train(run)
+                self.assertEqual([p.read_bytes() for p in (mark, log, plot)], [b"preserve"] * 3)
+                self.assertEqual(self.model.weight.item(), weight)
+                logger.assert_not_called()
+                loss.assert_not_called()
+                self.score.assert_not_called()
+
+    def test_direct_validation_rejects_before_reading_loaders(self):
+        folder = Path("model_performance/old")
+        folder.mkdir(parents=True)
+        (folder / "best_model.pt").write_bytes(b"preserve")
+        # Empty iterators would raise StopIteration if the check came too late.
+        with self.assertRaises(FileExistsError):
+            utils.compute_loss_all_batches(self.model, iter([]), iter([]), {}, 1, torch.device("cpu"),
+                                           itr=1, filename_suffix="old")
+        self.score.assert_not_called()

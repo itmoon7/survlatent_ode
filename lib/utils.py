@@ -469,6 +469,14 @@ def subsample_observed_data(data_dict, n_tp_to_sample = None, n_points_to_cut = 
 DEFAULT_C_INDEX_HORIZON = 180  # Completed bins after prediction, independent of the absolute grid.
 
 
+def _check_fresh_run(run_id):
+	"""Reject a reused run before a log or validation plot can be overwritten."""
+	directory = os.path.join('model_performance', run_id)
+	files = ('model_performance_0_' + run_id + '.npy', 'latest_model.pt', 'best_model.pt', '.pending_best.pt')
+	if any(os.path.exists(os.path.join(directory, name)) for name in files):
+		raise FileExistsError("Existing validation history or checkpoint: resume or use a fresh run ID")
+
+
 def _save_selected_checkpoint(directory, epoch, mean_aucs, snapshot):
 	"""Retain the first primary AUC maximum across restarts. Publish from epoch 3."""
 	pending = os.path.join(directory, '.pending_best.pt')
@@ -506,6 +514,8 @@ def compute_loss_all_batches(model, train_dataloader, valid_dataloader, params_d
 	surv_est = None, dataset = None, bootstrap = False, feat_names = None, max_pred_window = None, min_max_data_tuple = None, survival_loss_scale = 10, optimizer = None, n_events = 1, valid_batch_size = 200, c_index_horizon=DEFAULT_C_INDEX_HORIZON):
 
 	curr_epoch = itr // n_batches_train
+	if plot_concord_ibs_across_epoch and curr_epoch == 1:
+		_check_fresh_run(filename_suffix)
 	# print('curr_epoch : ', curr_epoch)
 	batch_dict_train = get_next_batch(train_dataloader)
 
@@ -568,10 +578,6 @@ def compute_loss_all_batches(model, train_dataloader, valid_dataloader, params_d
 	
 	if plot_concord_ibs_across_epoch:
 		directory = os.path.join('model_performance', filename_suffix)
-		# A fresh run must never append to another run's selection history.
-		if curr_epoch == 1 and any(os.path.exists(os.path.join(directory, name)) for name in
-				('model_performance_0_' + filename_suffix + '.npy', 'latest_model.pt', 'best_model.pt', '.pending_best.pt')):
-			raise FileExistsError("Existing validation history or checkpoint: resume or use a fresh run ID")
 		# load previous records 
 		model_performance_total = []
 		for event_idx in range(n_events):
@@ -642,54 +648,47 @@ def check_mask(data, mask):
 	assert(torch.sum(data[mask == 0.] != 0.) == 0)
 
 def perform_bootstrap_quantile(test_stat, quant_to_event_oi_train_test_surv_dict, boot_iter = 5000, alpha = 0.05, ef_surv = False, max_pred_window = None, cidx_bootstrap = False):
-	"""
-	Obtain confidence interval of median via bootstrap
-	"""
-	sampled_stats_dic = {}; sampled_ses_dic = {}; delta_conf_int_dic = {}
-	if ef_surv:
-		sampled_stats_dic['bs'] = create_perf_quantile_dict(quant_to_event_oi_train_test_surv_dict)
-		sampled_ses_dic['bs'] = create_perf_quantile_dict(quant_to_event_oi_train_test_surv_dict)
-	else:
-		sampled_stats_dic['auc'] = create_perf_quantile_dict(quant_to_event_oi_train_test_surv_dict)
-		sampled_ses_dic['auc'] = create_perf_quantile_dict(quant_to_event_oi_train_test_surv_dict)
-		delta_conf_int_dic['auc'] = create_perf_quantile_dict(quant_to_event_oi_train_test_surv_dict)
-		sampled_stats_dic['bs'] = create_perf_quantile_dict(quant_to_event_oi_train_test_surv_dict)
-		sampled_ses_dic['bs'] = create_perf_quantile_dict(quant_to_event_oi_train_test_surv_dict)
-		# sampled_stats_dic['c_idx'] = create_perf_quantile_dict(quant_to_event_oi_train_test_surv_dict)
-		# sampled_ses_dic['c_idx'] = create_perf_quantile_dict(quant_to_event_oi_train_test_surv_dict)
+	"""Bootstrap SEs from the finite draws for each metric at each quantile."""
+	metrics = ('bs',) if ef_surv else ('auc', 'bs')
+	sampled_stats_dic = {m: create_perf_quantile_dict(quant_to_event_oi_train_test_surv_dict) for m in metrics}
+	# scikit-survival raises ValueError for unsupported draws and for input errors.
+	# Only the known follow-up and censoring failures can be skipped.
+	unsupported = ("all samples are censored", "all times must be within follow-up time of test data:",
+				   "censoring survival function is zero at one or more time points",
+				   "time must be smaller than largest observed time point:")
 
-	skipped_iter = 0
 	for i in tqdm(range(boot_iter), desc = 'Bootstrapping...'):
-		# for each quantile
-		for quant, (event_oi_train, event_oi, surv_metric_oi, quant_time, surv_metric_oi_cum, last_observed_points_oi) in quant_to_event_oi_train_test_surv_dict.items():
-			resampled_indicies = np.random.choice(np.arange(len(event_oi)), len(event_oi), replace = True)
+		for quant, (event_oi_train, event_oi, surv_metric_oi, quant_time, _, _) in quant_to_event_oi_train_test_surv_dict.items():
+			indices = np.random.choice(np.arange(len(event_oi)), len(event_oi), replace=True)
+			events = event_oi[indices]
+			predictions = surv_metric_oi[indices]
+			# Share this resample, but a missing AUC need not invalidate its Brier score.
+			for metric in metrics:
+				try:
+					if metric == 'auc':
+						# A draw without cases by this time can yield 0/0. Report it once below.
+						with np.errstate(invalid='ignore'):
+							value = cumulative_dynamic_auc(event_oi_train, events, predictions, quant_time)[0][0]
+					else:
+						survival = predictions if ef_surv else 1 - predictions
+						value = brier_score(event_oi_train, events, survival, quant_time)[1][0]
+				except ValueError as exc:
+					if not str(exc).startswith(unsupported):
+						raise
+					continue
+				if np.isfinite(value):
+					sampled_stats_dic[metric][quant].append(value)
 
-			event_oi_sampled = event_oi[resampled_indicies]
-			metric_oi_sampled = surv_metric_oi[resampled_indicies]
-			if not ef_surv:
-				last_observed_points_oi_sampled = last_observed_points_oi[resampled_indicies]
-			if ef_surv:
-				try:
-					bs = brier_score(event_oi_train, event_oi_sampled, metric_oi_sampled, quant_time)[1][0]
-				except:
-					print(f"Invalid time window. Skipping the current bootstrap iteration: {i}")
-					skipped_iter += 1
-					continue
-				sampled_stats_dic['bs'][quant].append(bs)
-			else:
-				try:
-					auc, mean_auc = cumulative_dynamic_auc(event_oi_train, event_oi_sampled, metric_oi_sampled, quant_time)
-				except:
-					print(f"Invalid time window. Skipping the current bootstrap iteration: {i}")
-					skipped_iter += 1
-					continue
-				sampled_stats_dic['auc'][quant].append(auc[0])
-				bs = brier_score(event_oi_train, event_oi_sampled, 1-metric_oi_sampled, quant_time)[1][0]
-				sampled_stats_dic['bs'][quant].append(bs)
-				# breakpoint()
+	sampled_ses_dic = {m: {} for m in metrics}
 	for metric, sub_dict in sampled_stats_dic.items():
-		for quant, metric_vals in sub_dict.items():
-			sampled_ses_dic[metric][quant] = np.round(math.sqrt(1/(boot_iter-skipped_iter) * sum((np.asarray(metric_vals) - np.mean(metric_vals))**2)), 4)
+		for quant, values in sub_dict.items():
+			n = len(values)
+			if n < boot_iter or n < 2:
+				message = f"Bootstrap {metric} at quantile {quant} has {n}/{boot_iter} valid draws"
+				if n < 2:
+					message += ", SE unavailable"
+				warnings.warn(message, RuntimeWarning, stacklevel=2)
+			sampled_ses_dic[metric][quant] = np.round(np.std(values, ddof=0), 4) if n >= 2 else np.nan
 	return sampled_ses_dic
 
 def perform_bootstrap_v2(test_stat, event_oi_train, event_oi, surv_metric_oi, surv_metric_oi_mean, test_quantile_times, boot_iter = 5000, alpha = 0.05):
@@ -1822,39 +1821,28 @@ def get_data_min_max(records, dataset = None, device = None, check_extrapolation
 	return data_min, data_max
 
 def train_surv_model(model, data_obj, params_dic, device = None, surv_est = None, max_pred_window = None, run_id = None, dataset = None, survival_loss_scale = 10, n_latent_traj = 1, early_stopping = False, survival_loss_exp = False, train_info = None, n_events = 1, wait_until_full_surv_loss = 15):
-	
+	if train_info is None:
+		_check_fresh_run(run_id)
+	for parent in ('model_performance', 'surv_curves'):
+		os.makedirs(os.path.join(parent, run_id), exist_ok=True)
+
 	ckpt_path = os.path.join('experiments/','experiment_' + str(run_id) + '.ckpt')
 
 	file_name = os.path.basename(__file__)[:-3]
 	log_path = "logs/" + file_name + "_" + str(run_id) + ".log"
 	if not os.path.exists("logs/"):
 		makedirs("logs/")
-	logger = get_logger(logpath=log_path, filepath=os.path.abspath(__file__))
-	input_command = ''
-	logger.info(input_command)
-
-	# create local storage dir.
-	parent_dir = "model_performance/"
-	path = os.path.join(parent_dir, run_id)
-	if not os.path.exists(path):
-		os.mkdir(path)
-	else:
-		print('using currently existing directory : ', path)
-
-	parent_dir = "surv_curves/"
-	path = os.path.join(parent_dir, run_id)
-	if not os.path.exists(path):
-		os.mkdir(path)
-		print("Directory '% s' created" % run_id)
-	else:
-		print('using currently existing directory : ', path)
-
-	# parent_dir = path + '/reconstruction'
-	# if not os.path.exists(parent_dir):
-	# 	os.mkdir(parent_dir)
-	# 	print("Directory '% s' created" % parent_dir)
-	# else:
-	# 	print('using currently existing directory : ', parent_dir)
+	# get_logger adds root handlers. A later fit in this kernel must not write to this log.
+	logger = logging.getLogger()
+	handlers, level = logger.handlers[:], logger.level
+	try:
+		get_logger(logpath=log_path, filepath=os.path.abspath(__file__)).info('')
+	finally:
+		for handler in logger.handlers[:]:
+			if handler not in handlers:
+				logger.removeHandler(handler)
+				handler.close()
+		logger.setLevel(level)
 
 	optimizer = optim.Adamax(model.parameters(), lr=params_dic['lr'])
 	if train_info is not None: # prev latest model has been loaded
@@ -2199,7 +2187,7 @@ def create_perf_quantile_dict(quant_to_event_oi_train_test_surv_dict):
 
 def func_plot_survival_curves(surv_prob, cs_cif_total, labels, remaining_time_to_event, last_observed_points, n_events = 1, curr_epoch = None, filename_suffix = None):
 	for idx_ in range(n_events):
-		print('Event : ', str(idx_ + 1), ', Plotting 10 random survival curves...')
+		print('Plotting up to 10 curves for event', idx_ + 1)
 		fig, ax = plt.subplots()
 
 		# get samples who experience events
@@ -2212,7 +2200,8 @@ def func_plot_survival_curves(surv_prob, cs_cif_total, labels, remaining_time_to
 			random_choice_event = []
 
 		censored_idx = [idx for idx, val in enumerate(labels.cpu().numpy()) if val[0] == 0]
-		random_choice_censored = list(np.random.choice(censored_idx, 5, replace = False))
+		n_censored = min(5, len(censored_idx))
+		random_choice_censored = list(np.random.choice(censored_idx, n_censored, replace=False)) if n_censored else []
 		# if idx_ == 0:
 		# 	surv_total = [] # this is just for test
 		for j in random_choice_event + random_choice_censored:
@@ -2230,13 +2219,14 @@ def func_plot_survival_curves(surv_prob, cs_cif_total, labels, remaining_time_to
 				# 	surv = cs_cif_total[idx_][j] # plot cause-specific CIF#1 - surv_prob[j] # for censored plot 1 - event free survival
 				# else:
 				surv = cs_cif_total[idx_][j] # plot cause-specific CIF
-			# time is referenced to 0 (prediction start time)
-			t = np.arange(last_obsved_time, last_obsved_time + len(surv), 1) - last_obsved_time
+			# Offset zero includes the first completed interval after the last visit.
+			t = np.arange(1, len(surv) + 1)
 			ax.plot(t, surv, label = 'Remaining Event time : ' + str(remaining_tte) + ', Event : ' + str(label) + ', Starting time : ' + str(last_obsved_time))# + ', Observed tps : ' + str(observed_tp_for_j))
 			ax.set_ylim([0, 1])
 		
-		ax.set(xlabel='time (hours)', ylabel='Surv Prob' if n_events == 1 else 'CIF')
-		ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.095))
+		ax.set(xlabel='Completed bins since the last observation', ylabel='Survival probability' if n_events == 1 else 'CIF')
+		if random_choice_event or random_choice_censored:
+			ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.095))
 		fig.savefig("surv_curves/" + filename_suffix + "/surv_curves_" + str(curr_epoch) + "_" + filename_suffix + "_event_" + str(idx_ + 1) + ".pdf", bbox_inches='tight')
 		plt.close()
 
